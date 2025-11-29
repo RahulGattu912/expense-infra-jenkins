@@ -1,0 +1,246 @@
+pipeline {
+
+    /**************************************
+     * Agent Section
+     **************************************/
+    agent {
+        // Run this pipeline on the Jenkins node with label "AGENT-1"
+        label 'AGENT-1'
+    }
+
+    /**************************************
+     * Pipeline Options
+     **************************************/
+    options {
+        // Stop build if it runs more than 30 minutes
+        timeout(time: 30, unit: 'MINUTES')
+
+        // Avoid two builds running in parallel for same job
+        disableConcurrentBuilds()
+
+        // Enable ANSI colored output in logs
+        ansiColor('xterm')
+    }
+
+    /**************************************
+     * Input Parameters
+     **************************************/
+    parameters {
+        // User chooses whether to apply or destroy infrastructure
+        choice(
+            name: 'ACTION',
+            choices: ['apply', 'destroy'],
+            description: 'Select Action'
+        )
+    }
+
+    /**************************************
+     * Pipeline Stages
+     **************************************/
+    stages {
+
+        /**************************************
+         * Stage 1: Terraform Init and Plan
+         **************************************/
+        stage('Init and Plan') {
+            steps {
+                // Use AWS credentials stored in Jenkins credentials store
+                withAWS(region: 'us-east-1', credentials: 'aws-creds') {
+
+                    sh """
+                        # Go inside the SG terraform folder
+                        cd 10-sg
+
+                        # Initialize terraform backend and providers
+                        terraform init -reconfigure
+
+                        # Create terraform plan and save as tfplan
+                        terraform plan -out=tfplan
+                    """
+                }
+            }
+        }
+
+        /**************************************
+         * Stage 2: Terraform Apply or Destroy
+         **************************************/
+        stage('Apply or Destroy') {
+
+            /*
+            // Optional manual confirmation step
+            input {
+                message "Should we continue to ${params.ACTION}?"
+                ok "Yes"
+            }
+            */
+
+            steps {
+                withAWS(region: 'us-east-1', credentials: 'aws-creds') {
+
+                    sh """
+                        cd 10-sg
+
+                        # Check parameter and run corresponding terraform command
+                        if [ ${params.ACTION} == 'apply' ]
+                        then
+                            terraform apply -auto-approve tfplan
+
+                        elif [ ${params.ACTION} == 'destroy' ]
+                        then
+                            terraform destroy -auto-approve
+
+                        fi
+                    """
+                }
+            }
+        }
+
+        /**************************************
+         * Stage 3: Destroy VPC (Downstream Job)
+         * Triggered ONLY when ACTION = destroy
+         **************************************/
+        stage('Destroy VPC') {
+            when {
+                // Run this stage only on destroy
+                expression { params.ACTION == 'destroy' }
+            }
+            steps {
+                // Trigger upstream VPC job to destroy VPC
+                // Non-blocking (wait: false) = run in background
+                build job: '00-vpc',
+                      parameters: [string(name: 'ACTION', value: "destroy")],
+                      wait: false
+            }
+        }
+
+        /**************************************
+         * Stage 4: Parallel Execution
+         * Runs only on APPLY
+         **************************************/
+        stage('Parallel') {
+            when {
+                expression { params.ACTION == 'apply' }
+            }
+
+            parallel {
+
+                /****************************
+                 * Parallel Job: Bastion
+                 ****************************/
+                stage('Bastion') {
+                    steps {
+                        build job: '20-bastion',
+                              parameters: [string(name: 'ACTION', value: "apply")],
+                              wait: false
+                    }
+                }
+
+                /****************************
+                 * Parallel Job: RDS
+                 ****************************/
+                stage('RDS') {
+                    steps {
+                        build job: '30-rds',
+                              parameters: [string(name: 'ACTION', value: "apply")],
+                              wait: false
+                    }
+                }
+
+                /****************************
+                 * Parallel Job: EKS
+                 ****************************/
+                stage('EKS') {
+                    steps {
+                        build job: '40-eks',
+                              parameters: [string(name: 'ACTION', value: "apply")],
+                              wait: false
+                    }
+                }
+
+                /****************************
+                 * Parallel Job: ECR
+                 ****************************/
+                stage('ECR') {
+                    steps {
+                        build job: '70-ecr',
+                              parameters: [string(name: 'ACTION', value: "apply")],
+                              wait: false
+                    }
+                }
+            }
+        }
+
+        /**************************************
+         * Stage 5: Sequential Execution
+         * Runs only when ACTION = apply
+         **************************************/
+        stage('Sequential') {
+            when {
+                expression { params.ACTION == 'apply' }
+            }
+
+            stages {
+
+                /****************************
+                 * Step 1: ACM Certificate
+                 ****************************/
+                stage('ACM') {
+                    steps {
+                        build job: '50-acm',
+                              parameters: [string(name: 'ACTION', value: "apply")]
+                    }
+                }
+
+                /****************************
+                 * Step 2: ALB Creation
+                 ****************************/
+                stage('ALB') {
+                    steps {
+                        build job: '60-alb',
+                              parameters: [string(name: 'ACTION', value: "apply")],
+                              wait: false
+                    }
+                }
+
+                /****************************
+                 * Step 3: CDN / CloudFront
+                 ****************************/
+                stage('CDN') {
+                    steps {
+                        build job: '80-cdn',
+                              parameters: [string(name: 'ACTION', value: "apply")],
+                              wait: false
+                    }
+                }
+            }
+        }
+    }
+
+    /**************************************
+     * Post Conditions
+     **************************************/
+    post {
+
+        /****************************
+         * Always run after pipeline
+         ****************************/
+        always {
+            echo "This section runs always"
+            deleteDir()   // Clean workspace
+        }
+
+        /****************************
+         * Run only on success
+         ****************************/
+        success {
+            echo "This section runs when pipeline succeeds"
+        }
+
+        /****************************
+         * Run only on failure
+         ****************************/
+        failure {
+            echo "This section runs when pipeline fails"
+        }
+    }
+}

@@ -1,0 +1,144 @@
+pipeline {
+
+    /**************************************
+     * Agent Section
+     **************************************/
+    agent {
+        // Run this pipeline on any Jenkins node (agent/slave)
+        // whose label matches 'AGENT-1'
+        label 'AGENT-1'
+    }
+
+    /**************************************
+     * Pipeline Options
+     **************************************/
+    options {
+        // Stop pipeline if it exceeds 30 minutes
+        timeout(time: 30, unit: 'MINUTES')
+
+        // Ensure only one build runs at a time
+        disableConcurrentBuilds()
+
+        // Enable colored output in console logs
+        // Download ansicolor plugin in order to show colored text in build output
+        ansiColor('xterm')
+    }
+
+    /**************************************
+     * Input Parameters
+     **************************************/
+    parameters {
+        // Dropdown to choose whether to apply or destroy Terraform infra
+        choice(
+            name: 'ACTION',
+            choices: ['apply', 'destroy'],
+            description: 'Select Action'
+        )
+    }
+
+    /**************************************
+     * Pipeline Stages
+     **************************************/
+    stages {
+
+        /**************************************
+         * Stage 1: Terraform Init & Plan
+         **************************************/
+        stage('Init and Plan') {
+            steps {
+                // Use AWS credentials stored in Jenkins credentials store
+                // Requires: "withAWS" step from AWS Credentials Plugin
+                // Also install aws pipeline steps plugin
+                withAWS(region: 'us-east-1', credentials: 'aws-creds') {
+
+                    sh """
+                        # Go inside VPC module directory
+                        cd 00-vpc
+
+                        # Terraform init (reconfigure to refresh backend)
+                        terraform init -reconfigure
+
+                        # Terraform plan and save output as tfplan file
+                        terraform plan -out=tfplan
+                    """
+                }
+            }
+        }
+
+        /**************************************
+         * Stage 2: Apply or Destroy
+         **************************************/
+        stage('Apply or Destroy') {
+            
+            // (Optional) Ask for manual confirmation
+            input {
+                message "Should we continue to ${params.ACTION}?"
+                ok "Yes"
+            }
+            
+            steps {
+                withAWS(region: 'us-east-1', credentials: 'aws-creds') {
+
+                    sh """
+                        cd 00-vpc
+
+                        # Conditional execution based on ACTION parameter
+                        if [ ${params.ACTION} == 'apply' ]
+                        then
+                            terraform apply -auto-approve tfplan
+
+                        elif [ ${params.ACTION} == 'destroy' ]
+                        then
+                            terraform destroy -auto-approve
+
+                        fi
+                    """
+                }
+            }
+        }
+
+        /**************************************
+         * Stage 3: Trigger SG Pipeline
+         **************************************/
+        stage('Trigger SG') {
+
+            // Only run when ACTION == apply
+            when {
+                expression { params.ACTION == 'apply' }
+            }
+
+            steps {
+                // Trigger another Jenkins job (10-sg)
+                // Pass ACTION = "apply"
+                // Run asynchronously (wait: false)
+                build job: '10-sg',
+                      parameters: [
+                          string(name: 'ACTION', value: "apply")
+                      ],
+                      wait: false
+            }
+        }
+    }
+
+    /**************************************
+     * Post Conditions
+     **************************************/
+    post {
+
+        // Always executed irrespective of success/failure
+        always {
+            echo "This sections runs always"
+            deleteDir() // Cleanup workspace
+        }
+
+        // Only runs when pipeline succeeds
+        success {
+            echo "This section run when pipeline success"
+        }
+
+        // Only runs when pipeline fails
+        failure {
+            echo "This section run when pipeline failure"
+        }
+    }
+}
